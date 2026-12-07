@@ -127,7 +127,8 @@ async function grouped(query: unknown, location: any, want: number): Promise<Hit
 }
 
 /** Recommendation needs at least one positive example. With only disliked
- * dishes, search the negated mean of their vectors instead. */
+ * dishes, search the negated mean of their vectors instead. The caller caps
+ * `negative` at MAX_IDS, which bounds this scroll. */
 async function negatedMean(negative: (string | number)[]): Promise<number[]> {
   const result = await post(`/collections/${COLLECTION}/points/scroll`, {
     filter: { must: [{ has_id: negative }] },
@@ -158,6 +159,71 @@ function toProduct(hit: Hit) {
   };
 }
 
+const MAX_IDS = 20;
+const MAX_QUERIES = 5;
+const MAX_QUERY_LENGTH = 200;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+type PointId = string | number;
+type Location = { latitude: number; longitude: number; radius_km: number };
+type SearchRequest = {
+  positive: PointId[];
+  negative: PointId[];
+  queries: string[];
+  strategy: "average_vector" | "best_score";
+  location: Location | null;
+  limit: number;
+};
+
+/** Point ids are unsigned integers or UUIDs, the two forms Qdrant has. */
+function pointIds(value: unknown): PointId[] | null {
+  if (value == null) return [];
+  if (!Array.isArray(value) || value.length > MAX_IDS) return null;
+  const ok = value.every((v) =>
+    typeof v === "number" ? Number.isSafeInteger(v) && v >= 0 : typeof v === "string" && UUID.test(v),
+  );
+  return ok ? value : null;
+}
+
+/** Validates a request body. Returns the cleaned request, or a message for a 400. */
+export function parseRequest(body: any): SearchRequest | string {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return "request body must be a JSON object";
+
+  const positive = pointIds(body.positive);
+  const negative = pointIds(body.negative);
+  if (!positive || !negative) return `positive and negative must be arrays of at most ${MAX_IDS} point ids`;
+
+  const rawQueries = body.queries ?? [];
+  if (
+    !Array.isArray(rawQueries) ||
+    rawQueries.length > MAX_QUERIES ||
+    !rawQueries.every((q) => typeof q === "string" && q.length <= MAX_QUERY_LENGTH)
+  ) {
+    return `queries must be an array of at most ${MAX_QUERIES} strings of at most ${MAX_QUERY_LENGTH} characters`;
+  }
+
+  let location: Location | null = null;
+  if (body.location != null) {
+    const { latitude, longitude, radius_km } = body.location;
+    const ok =
+      [latitude, longitude, radius_km].every((n) => typeof n === "number" && Number.isFinite(n)) &&
+      Math.abs(latitude) <= 90 &&
+      Math.abs(longitude) <= 180 &&
+      radius_km > 0;
+    if (!ok) return "location must have numeric latitude, longitude and radius_km";
+    location = { latitude, longitude, radius_km };
+  }
+
+  return {
+    positive,
+    negative,
+    queries: rawQueries.filter((q: string) => q.trim()),
+    strategy: body.strategy === "average_vector" ? "average_vector" : "best_score",
+    location,
+    limit: Math.max(1, Math.min(Number(body.limit) || DEFAULT_LIMIT, MAX_LIMIT)),
+  };
+}
+
 type Req = { method?: string; body?: any };
 type Res = { status(code: number): Res; json(body: unknown): void };
 
@@ -167,13 +233,18 @@ export default async function handler(req: Req, res: Res) {
     return;
   }
 
-  const body = typeof req.body === "string" ? JSON.parse(req.body || "{}") : (req.body ?? {});
-  const positive: (string | number)[] = body.positive ?? [];
-  const negative: (string | number)[] = body.negative ?? [];
-  const queries: string[] = (body.queries ?? []).filter((q: string) => q && q.trim());
-  const strategy = body.strategy === "average_vector" ? "average_vector" : "best_score";
-  const location = body.location ?? null;
-  const limit = Math.max(1, Math.min(Number(body.limit) || DEFAULT_LIMIT, MAX_LIMIT));
+  let parsed: SearchRequest | string;
+  try {
+    // Reading req.body can itself throw when the JSON is malformed.
+    parsed = parseRequest(typeof req.body === "string" ? JSON.parse(req.body || "{}") : (req.body ?? {}));
+  } catch {
+    parsed = "request body must be valid JSON";
+  }
+  if (typeof parsed === "string") {
+    res.status(400).json({ detail: parsed });
+    return;
+  }
+  const { positive, negative, queries, strategy, location, limit } = parsed;
 
   try {
     let hits: Hit[];
