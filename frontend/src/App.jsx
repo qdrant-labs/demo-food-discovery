@@ -52,9 +52,10 @@ function App() {
     setHasSearched(true);
     try {
       const results = await search({
-        positive: liked.map((f) => f.id),
-        negative: disliked.map((f) => f.id),
-        queries: text && text.trim() ? [text.trim()] : [],
+        // The API accepts at most 20 ids per list and 200 characters per query.
+        positive: liked.slice(-20).map((f) => f.id),
+        negative: disliked.slice(-20).map((f) => f.id),
+        queries: text && text.trim() ? [text.trim().slice(0, 200)] : [],
         strategy: strategy ? "best_score" : "average_vector",
         location: loc
           ? { latitude: loc.latitude, longitude: loc.longitude, radius_km: loc.radius_km }

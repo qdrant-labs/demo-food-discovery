@@ -62,7 +62,7 @@ export default async function handler(req: Req, res: Res) {
     res.status(200).json(cached);
   } catch (err) {
     console.error("locations failed:", err);
-    res.status(500).json({ detail: `${err}`.slice(0, 200) });
+    res.status(500).json({ detail: "Locations are temporarily unavailable." });
   } finally {
     clearTimeout(timer);
   }
